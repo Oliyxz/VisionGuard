@@ -1,0 +1,9 @@
+dataset,arch,eps,A0_K20,A1_K20,A0_K50,A1_K50
+cifar100,vit,eps4,1.0,1.0,1.0,1.0
+cifar100,vit,eps8,1.0,1.0,1.0,1.0
+cifar100,convnext,eps4,0.97,1.0,0.98,1.0
+cifar100,convnext,eps8,0.99,1.0,1.0,1.0
+tinyimagenet,vit,eps4,0.99,0.985,0.985,0.99
+tinyimagenet,vit,eps8,1.0,1.0,1.0,1.0
+tinyimagenet,convnext,eps4,0.96,1.0,0.975,1.0
+tinyimagenet,convnext,eps8,0.99,1.0,0.995,1.0

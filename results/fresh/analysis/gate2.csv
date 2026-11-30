@@ -1,0 +1,5 @@
+dataset,arch,acc_drop_fp32_int8,qsim_int8_agreement,integer_ops,cond_acc,cond_agree,cond_int_kernels,passed,clean_acc.fp32,clean_acc.fp16,clean_acc.qsim,clean_acc.int8
+cifar100,vit,0.0020000000000000018,0.978,"['quantized::conv2d', 'quantized::linear']",True,True,True,True,0.924,0.925,0.922,0.922
+cifar100,convnext,0.02400000000000002,0.976,"['quantized::conv2d', 'quantized::layer_norm', 'quantized::linear']",True,True,True,True,0.917,0.917,0.887,0.893
+tinyimagenet,vit,0.009000000000000008,0.953,"['quantized::conv2d', 'quantized::linear']",True,True,True,True,0.855,0.855,0.846,0.846
+tinyimagenet,convnext,0.0020000000000000018,0.98,"['quantized::conv2d', 'quantized::layer_norm', 'quantized::linear']",True,True,True,True,0.88,0.88,0.873,0.878

@@ -12,6 +12,12 @@ Pipeline per (dataset, architecture) pair
     5. efficiency (size, compression ratio, latency)
     6. analysis (ASR + bootstrap CI, McNemar + Holm, tipping points, D1-D3, plots)
 
+Evaluation protocol
+    Configuration choices (operator policy, FP16 loss scale, proxy-agreement threshold) are made on a
+    development subset (Config.eval_set = "dev", seed 0). The reported results are then computed once on a
+    disjoint fresh subset (Config.eval_set = "fresh", seed 1) with the same fine-tuned weights and the
+    same calibrated quantisation state (see prepare_fresh_dir / check_fresh_disjoint).
+
 Design notes
     * Quantisation uses PyTorch FX graph-mode with a fake-quantised model that is
       calibrated once. The INT8 model is produced with convert_fx from that very
@@ -129,6 +135,13 @@ class Config:
     # operation types left in FLOAT (not quantised). Residual adds carry large outliers that 8 bits cannot represent;
     # concatenation (class token + patches) mixes different scales. Same policy for every model/run.
     float_ops: Tuple[str, ...] = ("add", "cat", "layer_norm", "mul", "depthwise_conv")
+    # ABLATION: keep EVERY LayerNorm in float, including ConvNeXt's 18 in-block ones that the default policy
+    # lets run as integer kernels. Results go to a separate "ln_float" sub-folder (see Ctx.rd).
+    float_layernorm: bool = False
+    # Which evaluation images to attack: "dev" = the original class-stratified subset (seed 0, used while tuning the
+    # operator policy, loss scale and gate thresholds); "fresh" = a NEW subset of the same size and sampling method that
+    # shares no image with "dev". Use a separate out_dir for "fresh" (see prepare_fresh_dir).
+    eval_set: str = "dev"
     # explicit (dataset, arch) pairs to run; None -> every dataset x every architecture.
     # Lets two people split the grid evenly, e.g. (("cifar100","convnext"), ("tinyimagenet","vit")).
     pairs: Optional[Tuple[Tuple[str, str], ...]] = None
@@ -343,12 +356,14 @@ def iterate(data: ArrayData, bs: int, shuffle: bool, device, pad: int = 0, gen: 
         yield x, y
 
 
-def stratified_subset(labels: torch.Tensor, per_class: int, seed: int) -> np.ndarray:
+def stratified_subset(labels: torch.Tensor, per_class: int, seed: int, exclude: Optional[np.ndarray] = None) -> np.ndarray:
     rng = np.random.default_rng(seed)
     labels = labels.numpy()
     idx = []
     for c in np.unique(labels):
         ci = np.where(labels == c)[0]
+        if exclude is not None:
+            ci = np.setdiff1d(ci, exclude)
         idx.extend(rng.choice(ci, size=min(per_class, len(ci)), replace=False).tolist())
     return np.sort(np.array(idx))
 
@@ -595,7 +610,15 @@ def build_quantised(cfg: Config, net: Net, calib_x: torch.Tensor, device, state_
     Per-channel symmetric INT8 weights, per-tensor asymmetric INT8 activations, histogram observers."""
     S = cfg.model_input_size
     bb = copy.deepcopy(net.backbone).cpu().train()
-    prepared = prepare_qat_fx(bb, _qconfig_mapping(cfg, bb), (torch.randn(2, 3, S, S),))
+    pcc = None
+    if cfg.float_layernorm:
+        # Treat every LayerNorm as an opaque module so FX cannot inline it (timm's in-block LayerNorm is inlined as
+        # F.layer_norm and then quantised); an opaque module with qconfig None stays in float.
+        from torch.ao.quantization.fx.custom_config import PrepareCustomConfig
+
+        ln_names = [n for n, m in bb.named_modules() if isinstance(m, nn.LayerNorm)]
+        pcc = PrepareCustomConfig().set_non_traceable_module_names(ln_names)
+    prepared = prepare_qat_fx(bb, _qconfig_mapping(cfg, bb), (torch.randn(2, 3, S, S),), prepare_custom_config=pcc)
     front = copy.deepcopy(net.front).to(device).eval()
     if state_path and os.path.exists(state_path):
         prepared.load_state_dict(torch.load(state_path, map_location="cpu"))
@@ -660,7 +683,11 @@ class Ctx:
 
     @property
     def rd(self):
-        return self.cfg.run_dir(self.ds, self.arch)
+        d = self.cfg.run_dir(self.ds, self.arch)
+        if self.cfg.float_layernorm:  # ablation outputs never overwrite the main results
+            d = os.path.join(d, "ln_float")
+            os.makedirs(d, exist_ok=True)
+        return d
 
 
 def setup_context(
@@ -689,7 +716,13 @@ def setup_context(
         gate1(cfg, ds, arch, fp32, test, device)
     fp16 = HalfNet(fp32).eval() if device.type == "cuda" else None
     # 2) evaluation subset (class-stratified, fixed seed) and calibration set (disjoint, from train)
-    idx = stratified_subset(test.y, cfg.eval_per_class[ds], seed=0)
+    idx = stratified_subset(test.y, cfg.eval_per_class[ds], seed=0)  # "dev" subset
+    if cfg.eval_set == "fresh":
+        dev_idx = idx
+        idx = stratified_subset(test.y, cfg.eval_per_class[ds], seed=1, exclude=dev_idx)
+        assert len(idx) == len(dev_idx) and len(np.intersect1d(idx, dev_idx)) == 0, "fresh subset overlaps the dev subset"
+    elif cfg.eval_set != "dev":
+        raise ValueError(f"cfg.eval_set must be 'dev' or 'fresh', got {cfg.eval_set!r}")
     x, y = test.floats(torch.from_numpy(idx)), test.y[idx]
     ctx = Ctx(cfg, ds, arch, device, train, test, fp32, fp16, eval_idx=idx, x=x, y=y)
     if quantise:
@@ -698,7 +731,7 @@ def setup_context(
         cidx = rng.choice(len(train), size=min(cfg.calib_n, len(train)), replace=False)
         calib = train.floats(torch.from_numpy(cidx))
         ctx.qsim, ctx.int8 = build_quantised(
-            cfg, fp32, calib, device, state_path=os.path.join(rd, f"quant_state{state_suffix}.pt")
+            cfg, fp32, calib, device, state_path=os.path.join(rd, f"quant_state{state_suffix}{'_lnfloat' if cfg.float_layernorm else ''}.pt")
         )
         for m in (ctx.qsim, ctx.int8):
             m.eval()
@@ -1295,6 +1328,31 @@ def apgd_check(ctx: Ctx, eps_list=(2, 4), n: int = 500, steps: int = 50) -> pd.D
     return pd.DataFrame(rows)
 
 
+def prepare_fresh_dir(src_dir: str, dst_dir: str, pairs) -> None:
+    """Copy (never move or delete) what a fresh-image run re-uses from the original results folder: the fine-tuned FP32
+    weights, gate-1 result, calibrated INT8 scales and the (image-independent) efficiency table. Existing files are kept."""
+    import shutil
+
+    for ds, arch in pairs:
+        s, d = os.path.join(src_dir, f"{ds}_{arch}"), os.path.join(dst_dir, f"{ds}_{arch}")
+        os.makedirs(d, exist_ok=True)
+        for fn in ("fp32_final.pt", "gate1.json", "quant_state.pt", "efficiency.csv", "finetune_history.csv"):
+            if os.path.exists(os.path.join(s, fn)) and not os.path.exists(os.path.join(d, fn)):
+                shutil.copy2(os.path.join(s, fn), os.path.join(d, fn))
+            elif not os.path.exists(os.path.join(s, fn)) and fn in ("fp32_final.pt", "gate1.json", "quant_state.pt"):
+                raise FileNotFoundError(f"{os.path.join(s, fn)} missing - check src_dir is VisionGuard_results")
+        print(f"[{ds}/{arch}] ready:", sorted(os.listdir(d)))
+
+
+def check_fresh_disjoint(dev_dir: str, fresh_dir: str, pairs) -> None:
+    """Verify from the saved clean.npz files that the two evaluation subsets share no image."""
+    for ds, arch in pairs:
+        a = np.load(os.path.join(dev_dir, f"{ds}_{arch}", "clean.npz"), allow_pickle=True)["idx"]
+        b = np.load(os.path.join(fresh_dir, f"{ds}_{arch}", "clean.npz"), allow_pickle=True)["idx"]
+        print(f"[{ds}/{arch}] dev n={len(a)}  fresh n={len(b)}  overlap={len(np.intersect1d(a, b))}")
+        assert len(np.intersect1d(a, b)) == 0, "evaluation subsets overlap"
+
+
 def run_over_pairs(cfg: Config, fn, csv_name: str) -> pd.DataFrame:
     """Run fn(ctx) for every (dataset, architecture) pair, save the concatenated result to analysis/<csv_name>."""
     out, cache = [], {}
@@ -1326,6 +1384,78 @@ SCEN = {
     ("A2", "int8"): "A2_int8",
     ("A2", "fp16"): "A2_fp16",
 }
+
+
+# ----------------------------------------------------------------------------
+# Control experiment: ConvNeXt with all layer normalisations kept in float
+# ----------------------------------------------------------------------------
+
+
+def run_ln_float_ablation(cfg: Config, ds: str, arch: str = "convnext", data=None, kinds=("PGD",), eps_list=(1, 2, 4, 8)):
+    """Same fine-tuned model, calibration set, seed, attacks and operator policy as the main run; the ONLY change is
+    that every LayerNorm stays in float. Re-uses the existing fp32_final.pt, writes to <pair>/ln_float/."""
+    import dataclasses
+
+    ckpt = os.path.join(cfg.run_dir(ds, arch), "fp32_final.pt")
+    if not os.path.exists(ckpt):  # stops Colab from silently re-training into an empty folder
+        raise FileNotFoundError(f"{ckpt} not found - check cfg.out_dir points at VisionGuard_results (it would retrain).")
+    ctx = setup_context(dataclasses.replace(cfg, float_layernorm=True), ds, arch, data=data)
+    clean_predictions(ctx)
+    gate2(ctx)
+    run_attacks(ctx, kinds=kinds, eps_list=list(eps_list))
+    return ctx
+
+
+def compare_ln_ablation(cfg: Config, ds: str, arch: str = "convnext", kind: str = "PGD", eps_list=(1, 2, 4, 8)) -> pd.DataFrame:
+    """Paired comparison on ONE common image set (correct under FP32, FP16, INT8 and INT8 with float LayerNorm).
+    gap = ASR(INT8) - ASR(FP32 white-box), in percentage points; 'removed' = gap(default) - gap(float LN)."""
+    from scipy.stats import binomtest
+
+    base = cfg.run_dir(ds, arch)
+    var = os.path.join(base, "ln_float")
+    cb = dict(np.load(os.path.join(base, "clean.npz"), allow_pickle=True))
+    cv = dict(np.load(os.path.join(var, "clean.npz"), allow_pickle=True))
+    assert np.array_equal(cb["idx"], cv["idx"]), "evaluation images differ between the two runs"
+    y = cb["y"]
+    ok = (cb["fp32"] == y) & (cb["int8"] == y) & (cv["int8"] == y)
+    if "fp16" in cb:
+        ok &= cb["fp16"] == y
+    n = int(ok.sum())
+    rng = np.random.default_rng(0)
+    boot = rng.integers(0, n, size=(cfg.n_boot, n))
+    rows = []
+    for e in eps_list:
+        ab = np.load(os.path.join(base, "attacks", f"{kind}_eps{e:03d}.npz"))
+        av = np.load(os.path.join(var, "attacks", f"{kind}_eps{e:03d}.npz"))
+        f0 = ab["A0_fp32"][ok] != y[ok]  # fooled: FP32 white-box (A0)
+        fb = ab["A1_int8"][ok] != y[ok]  # fooled: INT8, default policy (A1)
+        fv = av["A1_int8"][ok] != y[ok]  # fooled: INT8, all LayerNorms float (A1)
+
+        def pp(a):
+            return 100 * a.mean()
+
+        def ci(stat):
+            s = np.array([stat(b) for b in boot])
+            return np.percentile(s, [2.5, 97.5])
+
+        def mc(a, b):  # exact McNemar on paired binary outcomes
+            return float(binomtest(int((a & ~b).sum()), int((a & ~b).sum() + (~a & b).sum()), 0.5).pvalue) if (a != b).any() else 1.0
+
+        gap_b, gap_v = pp(fb) - pp(f0), pp(fv) - pp(f0)
+        lo_b, hi_b = ci(lambda b: 100 * (fb[b].mean() - f0[b].mean()))
+        lo_v, hi_v = ci(lambda b: 100 * (fv[b].mean() - f0[b].mean()))
+        lo_r, hi_r = ci(lambda b: 100 * (fb[b].mean() - fv[b].mean()))
+        rows.append(
+            dict(dataset=ds, arch=arch, attack=kind, eps255=e, n_matched=n,
+                 asr_fp32=pp(f0), asr_int8_default=pp(fb), asr_int8_lnfloat=pp(fv),
+                 gap_default=gap_b, gap_default_lo=lo_b, gap_default_hi=hi_b, p_default=mc(fb, f0),
+                 gap_lnfloat=gap_v, gap_lnfloat_lo=lo_v, gap_lnfloat_hi=hi_v, p_lnfloat=mc(fv, f0),
+                 removed_by_float_ln=gap_b - gap_v, removed_lo=lo_r, removed_hi=hi_r, p_removed=mc(fb, fv),
+                 clean_acc_int8_default=float((cb["int8"] == y).mean()), clean_acc_int8_lnfloat=float((cv["int8"] == y).mean()))
+        )
+    out = pd.DataFrame(rows)
+    out.to_csv(os.path.join(var, f"ln_ablation_{kind}.csv"), index=False)
+    return out
 
 
 def tipping_point(eps255: np.ndarray, asr: np.ndarray, tau: float) -> float:

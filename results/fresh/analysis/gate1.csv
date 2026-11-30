@@ -1,0 +1,5 @@
+dataset,arch,fp32_test_acc,threshold,passed
+cifar100,vit,0.9146,0.8,True
+cifar100,convnext,0.9106,0.8,True
+tinyimagenet,vit,0.8629,,True
+tinyimagenet,convnext,0.8763,,True
