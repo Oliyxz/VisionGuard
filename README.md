@@ -9,7 +9,7 @@ VisionGuard measures how FP16 and INT8 post-training quantisation change the adv
 | Path | Description |
 |---|---|
 | `visionguard.py` | Experiment library: data, models, fine-tuning, INT8 quantisation, attacks, diagnostics, efficiency, analysis |
-| `VisionGuard_experiments.ipynb` | Colab notebook that configures and runs the study |
+| `VisionGuard Experiments.ipynb` | Colab notebook that configures and runs the study |
 | `requirements.txt` | Package versions used for the reported results |
 | `results/fresh/analysis/` | Analysis tables on the fresh evaluation images (the reported results) |
 | `results/fresh/seed_study/` | Calibration and attack seed study on the fresh images |
